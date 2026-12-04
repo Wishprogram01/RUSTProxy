@@ -13,6 +13,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap,
 };
 use ratatui::{Frame, Terminal};
+use std::collections::VecDeque;
 use std::io::stdout;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,15 +29,23 @@ enum EditMode {
     Body,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum EditTarget {
+    Intercept,
+    Repeater,
+}
+
 struct App {
     active_tab: usize,
     transactions: Vec<HttpTransaction>,
     table_state: TableState,
     intercept_enabled: Arc<AtomicBool>,
-    pending_intercept: Option<(HttpTransaction, oneshot::Sender<InterceptDecision>)>,
+    intercept_queue: VecDeque<(HttpTransaction, oneshot::Sender<InterceptDecision>)>,
+    intercept_status: String,
     repeater_tx: Option<HttpTransaction>,
     repeater_status: String,
     edit_mode: EditMode,
+    edit_target: EditTarget,
     edit_buffer: String,
     filtering: bool,
     filter_query: String,
@@ -58,14 +67,30 @@ impl App {
             transactions: initial_txs,
             table_state,
             intercept_enabled,
-            pending_intercept: None,
+            intercept_queue: VecDeque::new(),
+            intercept_status: "Press [i] to enable Intercept mode, then send traffic.".to_string(),
             repeater_tx: None,
-            repeater_status: "Pilih request di tab History & tekan [r] untuk mula.".to_string(),
+            repeater_status: "Select a request in History and press [r] to start.".to_string(),
             edit_mode: EditMode::None,
+            edit_target: EditTarget::Repeater,
             edit_buffer: String::new(),
             filtering: false,
             filter_query: String::new(),
             storage,
+        }
+    }
+
+    fn active_edit_tx_mut(&mut self) -> Option<&mut HttpTransaction> {
+        match self.edit_target {
+            EditTarget::Intercept => self.intercept_queue.front_mut().map(|(tx, _)| tx),
+            EditTarget::Repeater => self.repeater_tx.as_mut(),
+        }
+    }
+
+    fn set_active_status(&mut self, msg: String) {
+        match self.edit_target {
+            EditTarget::Intercept => self.intercept_status = msg,
+            EditTarget::Repeater => self.repeater_status = msg,
         }
     }
 
@@ -114,6 +139,17 @@ fn parse_headers_text(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn next_method(current: &str) -> String {
+    match current {
+        "GET" => "POST",
+        "POST" => "PUT",
+        "PUT" => "PATCH",
+        "PATCH" => "DELETE",
+        _ => "GET",
+    }
+    .to_string()
+}
+
 pub async fn run_tui(
     mut event_rx: UnboundedReceiver<ProxyEvent>,
     event_tx: UnboundedSender<ProxyEvent>,
@@ -139,15 +175,24 @@ pub async fn run_tui(
                     }
                 }
                 ProxyEvent::InterceptRequest { tx_data, responder } => {
-                    app.pending_intercept = Some((tx_data, responder));
-                    app.active_tab = 1;
+                    let was_empty = app.intercept_queue.is_empty();
+                    app.intercept_queue.push_back((tx_data, responder));
+                    if was_empty {
+                        app.intercept_status =
+                            "Paused! Edit [m/e/h/b], then press [f] Forward or [d] Drop."
+                                .to_string();
+                    }
+                    // Only auto-switch to Intercept tab if user isn't actively typing
+                    if app.edit_mode == EditMode::None && !app.filtering {
+                        app.active_tab = 1;
+                    }
                 }
                 ProxyEvent::RepeaterResult(Ok(tx)) => {
-                    app.repeater_status = format!("Berjaya! Status: {}", tx.status.unwrap_or(0));
+                    app.repeater_status = format!("Success! Status: {}", tx.status.unwrap_or(0));
                     app.repeater_tx = Some(tx);
                 }
                 ProxyEvent::RepeaterResult(Err(err)) => {
-                    app.repeater_status = format!("Ralat: {}", err);
+                    app.repeater_status = format!("Error: {}", err);
                 }
             }
         }
@@ -160,16 +205,22 @@ pub async fn run_tui(
                     continue;
                 }
 
-                // Mod edit dalam Repeater (URL / Headers / Body)
+                // Shared editor handler for both Intercept and Repeater
                 if app.edit_mode != EditMode::None {
                     let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
                     match app.edit_mode {
                         EditMode::Url => match key.code {
                             KeyCode::Enter => {
-                                if let Some(ref mut tx) = app.repeater_tx {
-                                    tx.url = app.edit_buffer.trim().to_string();
-                                    app.repeater_status = "URL dikemas kini.".to_string();
+                                let new_url = app.edit_buffer.trim().to_string();
+                                let updated = if let Some(tx) = app.active_edit_tx_mut() {
+                                    tx.url = new_url;
+                                    true
+                                } else {
+                                    false
+                                };
+                                if updated {
+                                    app.set_active_status("URL updated.".to_string());
                                 }
                                 app.edit_mode = EditMode::None;
                             }
@@ -182,20 +233,24 @@ pub async fn run_tui(
                         },
                         EditMode::Headers | EditMode::Body => {
                             if is_ctrl && key.code == KeyCode::Char('s') {
-                                if let Some(ref mut tx) = app.repeater_tx {
-                                    if app.edit_mode == EditMode::Headers {
-                                        tx.req_headers = parse_headers_text(&app.edit_buffer);
-                                        app.repeater_status = format!(
-                                            "Headers disimpan ({} baris).",
+                                let buf = app.edit_buffer.clone();
+                                let mode = app.edit_mode;
+                                let msg = if let Some(tx) = app.active_edit_tx_mut() {
+                                    if mode == EditMode::Headers {
+                                        tx.req_headers = parse_headers_text(&buf);
+                                        Some(format!(
+                                            "Headers saved ({} lines).",
                                             tx.req_headers.len()
-                                        );
+                                        ))
                                     } else {
-                                        tx.req_body = app.edit_buffer.clone();
-                                        app.repeater_status = format!(
-                                            "Body disimpan ({} bait).",
-                                            tx.req_body.len()
-                                        );
+                                        tx.req_body = buf;
+                                        Some(format!("Body saved ({} bytes).", tx.req_body.len()))
                                     }
+                                } else {
+                                    None
+                                };
+                                if let Some(m) = msg {
+                                    app.set_active_status(m);
                                 }
                                 app.edit_mode = EditMode::None;
                             } else {
@@ -216,7 +271,7 @@ pub async fn run_tui(
                     continue;
                 }
 
-                // Mod tapisan/carian di tab History
+                // Filter mode in History tab
                 if app.filtering {
                     match key.code {
                         KeyCode::Enter => app.filtering = false,
@@ -254,6 +309,7 @@ pub async fn run_tui(
                         let current = app.intercept_enabled.load(Ordering::SeqCst);
                         app.intercept_enabled.store(!current, Ordering::SeqCst);
                     }
+                    // History tab controls
                     KeyCode::Char('/') if app.active_tab == 0 => {
                         app.filtering = true;
                     }
@@ -281,38 +337,81 @@ pub async fn run_tui(
                         if let Some(tx) = app.selected_transaction().cloned() {
                             app.repeater_tx = Some(tx);
                             app.repeater_status =
-                                "Sedia. [m] Method | [e] URL | [h] Headers | [b] Body | [s] Send"
+                                "Ready. [m] Method | [e] URL | [h] Headers | [b] Body | [s] Send"
                                     .to_string();
                             app.active_tab = 2;
                         }
                     }
+                    // Intercept tab controls (Live Edit + Forward / Drop)
+                    KeyCode::Char('m') if app.active_tab == 1 => {
+                        if let Some((tx, _)) = app.intercept_queue.front_mut() {
+                            tx.method = next_method(&tx.method);
+                            app.intercept_status = format!("Method changed to {}.", tx.method);
+                        }
+                    }
+                    KeyCode::Char('e') if app.active_tab == 1 => {
+                        if let Some((tx, _)) = app.intercept_queue.front() {
+                            app.edit_buffer = tx.url.clone();
+                            app.edit_target = EditTarget::Intercept;
+                            app.edit_mode = EditMode::Url;
+                        }
+                    }
+                    KeyCode::Char('h') if app.active_tab == 1 => {
+                        if let Some((tx, _)) = app.intercept_queue.front() {
+                            app.edit_buffer = tx
+                                .req_headers
+                                .iter()
+                                .map(|(k, v)| format!("{}: {}", k, v))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            app.edit_target = EditTarget::Intercept;
+                            app.edit_mode = EditMode::Headers;
+                        }
+                    }
+                    KeyCode::Char('b') if app.active_tab == 1 => {
+                        if let Some((tx, _)) = app.intercept_queue.front() {
+                            app.edit_buffer = tx.req_body.clone();
+                            app.edit_target = EditTarget::Intercept;
+                            app.edit_mode = EditMode::Body;
+                        }
+                    }
                     KeyCode::Char('f') if app.active_tab == 1 => {
-                        if let Some((tx, responder)) = app.pending_intercept.take() {
+                        if let Some((tx, responder)) = app.intercept_queue.pop_front() {
                             let _ = responder.send(InterceptDecision::Forward(tx));
+                            app.intercept_status = if app.intercept_queue.is_empty() {
+                                "Forwarded! Waiting for next request...".to_string()
+                            } else {
+                                format!(
+                                    "Forwarded! {} more request(s) in queue.",
+                                    app.intercept_queue.len()
+                                )
+                            };
                         }
                     }
                     KeyCode::Char('d') if app.active_tab == 1 => {
-                        if let Some((_, responder)) = app.pending_intercept.take() {
+                        if let Some((_, responder)) = app.intercept_queue.pop_front() {
                             let _ = responder.send(InterceptDecision::Drop);
+                            app.intercept_status = if app.intercept_queue.is_empty() {
+                                "Dropped! Waiting for next request...".to_string()
+                            } else {
+                                format!(
+                                    "Dropped! {} more request(s) in queue.",
+                                    app.intercept_queue.len()
+                                )
+                            };
                         }
                     }
-                    // Kawalan Repeater
+                    // Repeater tab controls
                     KeyCode::Char('m') if app.active_tab == 2 => {
                         if let Some(ref mut tx) = app.repeater_tx {
-                            tx.method = match tx.method.as_str() {
-                                "GET" => "POST",
-                                "POST" => "PUT",
-                                "PUT" => "PATCH",
-                                "PATCH" => "DELETE",
-                                _ => "GET",
-                            }
-                            .to_string();
-                            app.repeater_status = format!("Method ditukar kepada {}.", tx.method);
+                            tx.method = next_method(&tx.method);
+                            app.repeater_status = format!("Method changed to {}.", tx.method);
                         }
                     }
                     KeyCode::Char('e') if app.active_tab == 2 => {
                         if let Some(ref tx) = app.repeater_tx {
                             app.edit_buffer = tx.url.clone();
+                            app.edit_target = EditTarget::Repeater;
                             app.edit_mode = EditMode::Url;
                         }
                     }
@@ -324,18 +423,20 @@ pub async fn run_tui(
                                 .map(|(k, v)| format!("{}: {}", k, v))
                                 .collect::<Vec<_>>()
                                 .join("\n");
+                            app.edit_target = EditTarget::Repeater;
                             app.edit_mode = EditMode::Headers;
                         }
                     }
                     KeyCode::Char('b') if app.active_tab == 2 => {
                         if let Some(ref tx) = app.repeater_tx {
                             app.edit_buffer = tx.req_body.clone();
+                            app.edit_target = EditTarget::Repeater;
                             app.edit_mode = EditMode::Body;
                         }
                     }
                     KeyCode::Char('s') if app.active_tab == 2 => {
                         if let Some(tx) = app.repeater_tx.clone() {
-                            app.repeater_status = "Menghantar request...".to_string();
+                            app.repeater_status = "Sending request...".to_string();
                             let tx_sender = event_tx.clone();
                             tokio::spawn(async move {
                                 let result = send_request(&tx).await.map_err(|e| e.to_string());
@@ -383,16 +484,16 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Min(40), Constraint::Length(38)])
         .split(area);
 
-    let intercept_count = if app.pending_intercept.is_some() {
-        " (1!)"
+    let intercept_badge = if !app.intercept_queue.is_empty() {
+        format!(" ({}!)", app.intercept_queue.len())
     } else {
-        ""
+        String::new()
     };
     let total_warnings: usize = app.transactions.iter().map(|t| t.audit_warnings.len()).sum();
 
     let titles: Vec<Line> = vec![
         Line::from(" 1: History "),
-        Line::from(format!(" 2: Intercept{} ", intercept_count)),
+        Line::from(format!(" 2: Intercept{} ", intercept_badge)),
         Line::from(" 3: Repeater "),
         Line::from(format!(" 4: Auditor ({}) ", total_warnings)),
     ];
@@ -469,34 +570,38 @@ fn draw_footer_guide(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     match app.edit_mode {
         EditMode::Url => {
-            spans.extend(badge("Enter", "Simpan URL"));
-            spans.extend(badge("Esc", "Batal"));
+            spans.extend(badge("Enter", "Save URL"));
+            spans.extend(badge("Esc", "Cancel"));
         }
         EditMode::Headers => {
-            spans.extend(badge("Ctrl+S", "Simpan Headers"));
-            spans.extend(badge("Enter", "Baris Baru (Key: Value)"));
-            spans.extend(badge("Esc", "Batal"));
+            spans.extend(badge("Ctrl+S", "Save Headers"));
+            spans.extend(badge("Enter", "New Line (Key: Value)"));
+            spans.extend(badge("Esc", "Cancel"));
         }
         EditMode::Body => {
-            spans.extend(badge("Ctrl+S", "Simpan Body"));
-            spans.extend(badge("Enter", "Baris Baru"));
-            spans.extend(badge("Tab", "Inden"));
-            spans.extend(badge("Esc", "Batal"));
+            spans.extend(badge("Ctrl+S", "Save Body"));
+            spans.extend(badge("Enter", "New Line"));
+            spans.extend(badge("Tab", "Indent"));
+            spans.extend(badge("Esc", "Cancel"));
         }
         EditMode::None => {
             if app.filtering {
-                spans.extend(badge("Enter", "Kunci Tapisan"));
-                spans.extend(badge("Esc", "Padam & Keluar Tapis"));
+                spans.extend(badge("Enter", "Lock Filter"));
+                spans.extend(badge("Esc", "Clear & Exit"));
             } else {
-                spans.extend(badge("Tab/1-4", "Tukar Tab"));
+                spans.extend(badge("Tab/1-4", "Tabs"));
                 spans.extend(badge("i", "Intercept"));
                 match app.active_tab {
                     0 => {
-                        spans.extend(badge("/", "Tapis"));
-                        spans.extend(badge("j/k", "Pilih"));
+                        spans.extend(badge("/", "Filter"));
+                        spans.extend(badge("j/k", "Select"));
                         spans.extend(badge("r", "Repeater"));
                     }
                     1 => {
+                        spans.extend(badge("m", "Method"));
+                        spans.extend(badge("e", "URL"));
+                        spans.extend(badge("h", "Headers"));
+                        spans.extend(badge("b", "Body"));
                         spans.extend(badge("f", "Forward"));
                         spans.extend(badge("d", "Drop"));
                     }
@@ -509,7 +614,7 @@ fn draw_footer_guide(f: &mut Frame, app: &App, area: Rect) {
                     }
                     _ => {}
                 }
-                spans.extend(badge("q", "Keluar"));
+                spans.extend(badge("q", "Quit"));
             }
         }
     }
@@ -520,7 +625,7 @@ fn draw_footer_guide(f: &mut Frame, app: &App, area: Rect) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray))
             .title(Span::styled(
-                " Panduan Kekunci ",
+                " Keybindings ",
                 Style::default().fg(Color::Yellow),
             )),
     );
@@ -558,7 +663,7 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
 
     let filter_line = if app.filtering {
         Line::from(vec![
-            Span::styled(" 🔍 Tapis: ", Style::default().fg(Color::Yellow)),
+            Span::styled(" 🔍 Filter: ", Style::default().fg(Color::Yellow)),
             Span::styled(
                 format!("{}█", app.filter_query),
                 Style::default()
@@ -573,7 +678,7 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
         ])
     } else if !app.filter_query.is_empty() {
         Line::from(vec![
-            Span::styled(" 🔍 Tapisan Aktif: ", Style::default().fg(Color::Green)),
+            Span::styled(" 🔍 Active Filter: ", Style::default().fg(Color::Green)),
             Span::styled(
                 format!("\"{}\"", app.filter_query),
                 Style::default()
@@ -582,7 +687,7 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
             ),
             Span::styled(
                 format!(
-                    "  ({}/{} padanan — tekan [Esc] untuk padam)",
+                    "  ({}/{} matches — press [Esc] to clear)",
                     indices.len(),
                     app.transactions.len()
                 ),
@@ -591,7 +696,7 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
         ])
     } else {
         Line::from(Span::styled(
-            " 🔍 Tekan [/] untuk tapis ikut URL, method (GET/POST), kod status (200/404), atau amaran audit...",
+            " 🔍 Press [/] to filter by URL, method (GET/POST), status code (200/404), or audit warning...",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -605,7 +710,7 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 Color::DarkGray
             }))
-            .title(" Carian & Tapisan "),
+            .title(" Search & Filter "),
     );
     f.render_widget(filter_box, split[0]);
 
@@ -627,9 +732,9 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
                 _ => Color::Gray,
             };
             let (audit_text, audit_color) = if tx.audit_warnings.is_empty() {
-                ("✓ Bersih".to_string(), Color::Green)
+                ("✓ Clean".to_string(), Color::Green)
             } else {
-                (format!("⚠ {} amaran", tx.audit_warnings.len()), Color::Yellow)
+                (format!("⚠ {} warns", tx.audit_warnings.len()), Color::Yellow)
             };
 
             Row::new(vec![
@@ -660,7 +765,7 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
         ],
     )
     .header(
-        Row::new(vec!["ID", "Masa", "Method", "Status", "URL", "Audit"]).style(
+        Row::new(vec!["ID", "Time", "Method", "Status", "URL", "Audit"]).style(
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -748,9 +853,9 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(res_widget, detail_panes[1]);
     } else {
         let msg = if app.transactions.is_empty() {
-            "\n  Belum ada trafik direkodkan.\n  Uji: curl --cacert certs/ca.crt -x http://127.0.0.1:8080 https://httpbin.org/get"
+            "\n  No traffic captured yet.\n  Test: curl --cacert certs/ca.crt -x http://127.0.0.1:8080 https://httpbin.org/get"
         } else {
-            "\n  Tiada transaksi yang sepadan dengan tapisan carian anda."
+            "\n  No transactions match your current filter."
         };
         let empty = Paragraph::new(msg)
             .style(Style::default().fg(Color::DarkGray))
@@ -758,58 +863,166 @@ fn draw_history(f: &mut Frame, app: &mut App, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .title(" Butiran Request / Response "),
+                    .title(" Request / Response Details "),
             );
         f.render_widget(empty, split[2]);
     }
 }
 
 fn draw_intercept(f: &mut Frame, app: &App, area: Rect) {
-    let mut lines = Vec::new();
-    let border_color = if let Some((ref tx, _)) = app.pending_intercept {
-        lines.push(Line::from(Span::styled(
-            " ⏸ REQUEST DITAHAN — Menunggu keputusan anda!",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{} ", tx.method),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(tx.url.clone()),
-        ]));
-        lines.push(Line::from(""));
-        lines.extend(format_headers(&tx.req_headers));
-        if !tx.req_body.is_empty() {
-            lines.push(Line::from(""));
-            lines.push(Line::from(tx.req_body.clone()));
-        }
-        Color::Red
-    } else {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  Tiada request yang ditahan buat masa ini.",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(
-            "  Tekan [i] untuk hidupkan mod Intercept, kemudian hantar trafik.",
-        ));
-        Color::DarkGray
+    let Some((ref tx, _)) = app.intercept_queue.front() else {
+        let empty = Paragraph::new(format!("\n  {}", app.intercept_status))
+            .style(Style::default().fg(Color::DarkGray))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::DarkGray))
+                    .title(" Intercept Queue (0) "),
+            );
+        f.render_widget(empty, area);
+        return;
     };
 
-    let p = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
-                .title(" Intercept Queue "),
-        )
-        .wrap(Wrap { trim: false });
-    f.render_widget(p, area);
+    let editing_here = app.edit_target == EditTarget::Intercept;
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(6),
+            Constraint::Percentage(45),
+            Constraint::Min(5),
+        ])
+        .split(area);
+
+    // 1. Paused Request Info (Banner, Status, Method, URL)
+    let url_line = if editing_here && app.edit_mode == EditMode::Url {
+        Line::from(vec![
+            Span::styled("URL [e]: ", Style::default().fg(Color::Yellow)),
+            Span::styled(
+                format!("{}█", app.edit_buffer),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("URL [e]: ", Style::default().fg(Color::Cyan)),
+            Span::raw(tx.url.clone()),
+        ])
+    };
+
+    let info_lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "⏸ REQUEST PAUSED (Queue: {}) — [f] Forward | [d] Drop",
+                app.intercept_queue.len()
+            ),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            app.intercept_status.clone(),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(vec![
+            Span::styled("Method [m]: ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                tx.method.clone(),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        url_line,
+    ];
+
+    let info_box = Paragraph::new(info_lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(
+                if editing_here && app.edit_mode == EditMode::Url {
+                    Color::Yellow
+                } else {
+                    Color::Red
+                },
+            ))
+            .title(" Intercepted Request "),
+    );
+    f.render_widget(info_box, sections[0]);
+
+    // 2. Headers [h]
+    let (headers_widget, headers_border, headers_title) =
+        if editing_here && app.edit_mode == EditMode::Headers {
+            (
+                Paragraph::new(format!("{}█", app.edit_buffer))
+                    .style(Style::default().fg(Color::Yellow)),
+                Color::Yellow,
+                " Headers [EDITING — Ctrl+S save, Esc cancel] ",
+            )
+        } else {
+            let lines = if tx.req_headers.is_empty() {
+                vec![Line::from(Span::styled(
+                    "(No headers — press [h] to add)",
+                    Style::default().fg(Color::DarkGray),
+                ))]
+            } else {
+                format_headers(&tx.req_headers)
+            };
+            (Paragraph::new(lines), Color::White, " Headers [h] ")
+        };
+
+    f.render_widget(
+        headers_widget
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(headers_border))
+                    .title(headers_title),
+            )
+            .wrap(Wrap { trim: false }),
+        sections[1],
+    );
+
+    // 3. Body [b]
+    let (body_widget, body_border, body_title) =
+        if editing_here && app.edit_mode == EditMode::Body {
+            (
+                Paragraph::new(format!("{}█", app.edit_buffer))
+                    .style(Style::default().fg(Color::Yellow)),
+                Color::Yellow,
+                " Body [EDITING — Ctrl+S save, Esc cancel] ",
+            )
+        } else {
+            let content = if tx.req_body.is_empty() {
+                Line::from(Span::styled(
+                    "(Empty — press [b] to edit body)",
+                    Style::default().fg(Color::DarkGray),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    tx.req_body.clone(),
+                    Style::default().fg(Color::White),
+                ))
+            };
+            (Paragraph::new(vec![content]), Color::White, " Body [b] ")
+        };
+
+    f.render_widget(
+        body_widget
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(body_border))
+                    .title(body_title),
+            )
+            .wrap(Wrap { trim: false }),
+        sections[2],
+    );
 }
 
 fn draw_repeater(f: &mut Frame, app: &App, area: Rect) {
@@ -826,12 +1039,13 @@ fn draw_repeater(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
+    let editing_here = app.edit_target == EditTarget::Repeater;
+
     let panes = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
 
-    // Pecahkan panel kiri kepada: Info (Method/URL), Headers, dan Body
     let req_sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -841,8 +1055,7 @@ fn draw_repeater(f: &mut Frame, app: &App, area: Rect) {
         ])
         .split(panes[0]);
 
-    // 1. Kotak Info (Status, Method, URL)
-    let url_line = if app.edit_mode == EditMode::Url {
+    let url_line = if editing_here && app.edit_mode == EditMode::Url {
         Line::from(vec![
             Span::styled("URL [e]: ", Style::default().fg(Color::Yellow)),
             Span::styled(
@@ -881,34 +1094,36 @@ fn draw_repeater(f: &mut Frame, app: &App, area: Rect) {
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(if app.edit_mode == EditMode::Url {
-                Color::Yellow
-            } else {
-                Color::White
-            }))
+            .border_style(Style::default().fg(
+                if editing_here && app.edit_mode == EditMode::Url {
+                    Color::Yellow
+                } else {
+                    Color::White
+                },
+            ))
             .title(" Request Info "),
     );
     f.render_widget(info_box, req_sections[0]);
 
-    // 2. Kotak Headers [h]
-    let (headers_widget, headers_border, headers_title) = if app.edit_mode == EditMode::Headers {
-        (
-            Paragraph::new(format!("{}█", app.edit_buffer))
-                .style(Style::default().fg(Color::Yellow)),
-            Color::Yellow,
-            " Headers [EDITING — Ctrl+S simpan] ",
-        )
-    } else {
-        let lines = if tx.req_headers.is_empty() {
-            vec![Line::from(Span::styled(
-                "(Tiada headers — tekan [h] untuk tambah)",
-                Style::default().fg(Color::DarkGray),
-            ))]
+    let (headers_widget, headers_border, headers_title) =
+        if editing_here && app.edit_mode == EditMode::Headers {
+            (
+                Paragraph::new(format!("{}█", app.edit_buffer))
+                    .style(Style::default().fg(Color::Yellow)),
+                Color::Yellow,
+                " Headers [EDITING — Ctrl+S save] ",
+            )
         } else {
-            format_headers(&tx.req_headers)
+            let lines = if tx.req_headers.is_empty() {
+                vec![Line::from(Span::styled(
+                    "(No headers — press [h] to add)",
+                    Style::default().fg(Color::DarkGray),
+                ))]
+            } else {
+                format_headers(&tx.req_headers)
+            };
+            (Paragraph::new(lines), Color::White, " Headers [h] ")
         };
-        (Paragraph::new(lines), Color::White, " Headers [h] ")
-    };
 
     f.render_widget(
         headers_widget
@@ -923,32 +1138,28 @@ fn draw_repeater(f: &mut Frame, app: &App, area: Rect) {
         req_sections[1],
     );
 
-    // 3. Kotak Body [b]
-    let (body_widget, body_border, body_title) = if app.edit_mode == EditMode::Body {
-        (
-            Paragraph::new(format!("{}█", app.edit_buffer))
-                .style(Style::default().fg(Color::Yellow)),
-            Color::Yellow,
-            " Body [EDITING — Ctrl+S simpan] ",
-        )
-    } else {
-        let content = if tx.req_body.is_empty() {
-            Line::from(Span::styled(
-                "(Kosong — tekan [b] untuk masukkan JSON/body)",
-                Style::default().fg(Color::DarkGray),
-            ))
+    let (body_widget, body_border, body_title) =
+        if editing_here && app.edit_mode == EditMode::Body {
+            (
+                Paragraph::new(format!("{}█", app.edit_buffer))
+                    .style(Style::default().fg(Color::Yellow)),
+                Color::Yellow,
+                " Body [EDITING — Ctrl+S save] ",
+            )
         } else {
-            Line::from(Span::styled(
-                tx.req_body.clone(),
-                Style::default().fg(Color::White),
-            ))
+            let content = if tx.req_body.is_empty() {
+                Line::from(Span::styled(
+                    "(Empty — press [b] to add JSON/body)",
+                    Style::default().fg(Color::DarkGray),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    tx.req_body.clone(),
+                    Style::default().fg(Color::White),
+                ))
+            };
+            (Paragraph::new(vec![content]), Color::White, " Body [b] ")
         };
-        (
-            Paragraph::new(vec![content]),
-            Color::White,
-            " Body [b] ",
-        )
-    };
 
     f.render_widget(
         body_widget
@@ -963,7 +1174,6 @@ fn draw_repeater(f: &mut Frame, app: &App, area: Rect) {
         req_sections[2],
     );
 
-    // Panel Kanan: Response Headers + Body
     let mut res_lines = vec![
         Line::from(vec![
             Span::styled("Status: ", Style::default().fg(Color::Cyan)),
@@ -1019,7 +1229,7 @@ fn draw_auditor(f: &mut Frame, app: &App, area: Rect) {
 
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "\n  Tiada amaran audit pasif direkodkan lagi.",
+            "\n  No passive audit warnings recorded yet.",
             Style::default().fg(Color::DarkGray),
         )));
     }
