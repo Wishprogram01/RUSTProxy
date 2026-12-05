@@ -215,6 +215,8 @@ curl --cacert certs/ca.crt -x http://127.0.0.1:8080 https://httpbin.org/get
 > [!NOTE]
 > `rustprox` is intended exclusively for local debugging, learning network protocols, and passive security auditing of systems you own or have explicit written authorization to test.
 
+--STILL IN DEVELOPING PROCESS--
+
 ---
 
 ## License
